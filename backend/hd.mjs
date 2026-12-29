@@ -39,7 +39,21 @@ async function checkStatus(r,stage){
  if(r.ok)return
  const h=r.headers.get('retry-after')||''
  const wait=Number(h)||Math.ceil((Date.parse(h)-Date.now())/1000)||0
- await r.body?.cancel().catch(()=>{})
+ if(stage==='video'&&r.status===403&&r.body){
+  // Classify a bounded error prefix in memory; never log a response or URL.
+  const reader=r.body.getReader()
+  try{
+   const {value}=await reader.read()
+   const part=new TextDecoder().decode(value?.subarray(0,2048))
+   const why=/expired|expiration|过期/i.test(part)?'expired_link'
+    :/invalid range|range not satisfiable/i.test(part)?'invalid_range'
+    :/geoblock|geo.blocked|not available in your (country|region)/i.test(part)?'region'
+    :/ip mismatch|ip not match/i.test(part)?'network_mismatch'
+    :/invalid signature|signature mismatch/i.test(part)?'invalid_link'
+    :/access denied|forbidden/i.test(part)?'denied':'unspecified'
+   console.warn('media_block',why)
+  }catch{}finally{await reader.cancel().catch(()=>{})}
+ }else await r.body?.cancel().catch(()=>{})
  // Only constant stage names and numeric status codes, never URLs or responses.
  console.warn('media_response',stage,r.status)
  if([403,412,429].includes(r.status))bad('upstream_'+r.status,r.status,Math.max(wait,120),stage)
@@ -119,24 +133,88 @@ async function track(a,session,rev){
  cache.set(key,record)
  return record
 }
+// Serve seeks out of bounded byte ranges. A track object belongs to one
+// authorization revision. Nothing is written to disk or shared between tracks.
+const pageSize=2*1024*1024
+let recent
+function ranges(t){
+ if(recent?.t!==t){
+  if(recent)clearTimeout(recent.timer)
+  const entry={t,total:0,pages:new Map()}
+  recent=entry
+  const clear=setTimeout(()=>{if(recent===entry)recent=null},Math.min(150000,Math.max(1,(t.expire||Date.now()+150000)-Date.now())))
+  clear.unref()
+  entry.timer=clear
+ }
+ return recent
+}
+async function readPage(state,base,signal){
+ const end=Math.min(state.total||Infinity,base+pageSize)-1
+ const headers={range:'bytes='+base+'-'+end,referer:home,origin:new URL(home).origin,accept:'*/*','user-agent':userAgent}
+ const r=await fetch(state.t.url,{headers,redirect:'manual',signal})
+ await checkStatus(r,'video')
+ const cr=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(r.headers.get('content-range')||'')
+ if(r.status!==206||!cr||!finiteInt(+cr[3],1,Number.MAX_SAFE_INTEGER)||+cr[1]!==base||+cr[2]!==Math.min(end,+cr[3]-1)||+cr[2]<base||
+   (state.total&&state.total!==+cr[3])||(r.headers.has('content-length')&&Number(r.headers.get('content-length'))!==+cr[2]-base+1)){
+  await r.body?.cancel().catch(()=>{})
+  bad('invalid_range',502,0,'video')
+ }
+ state.total=+cr[3]
+ const buf=Buffer.alloc(+cr[2]-base+1)
+ let n=0
+ for await(const chunk of r.body){
+  if(n+chunk.length>buf.length)bad('invalid_range',502,0,'video')
+  buf.set(chunk,n)
+  n+=chunk.length
+ }
+ if(n!==buf.length)bad('invalid_range',502,0,'video')
+ return buf
+}
 // Only FFmpeg on loopback may read this randomly named stream. It never sees
 // private account data or a remote URL. Byte ranges avoid downloading full files.
 async function serveTrack(t,run){
  const path='/'+nonce()+'.m4s',requests=new Set()
- let failed=null,count=0
+ const pending=new Set(),stop=new AbortController()
+ let failed=null,count=0,misses=0
+ const state=ranges(t)
+ async function page(base){
+  let p=state.pages.get(base)
+  if(p)state.pages.delete(base)
+  else{
+   if(++misses>20)bad('size',413)
+   p=readPage(state,base,AbortSignal.any([stop.signal,AbortSignal.timeout(20000)]))
+   pending.add(p)
+   p.then(()=>pending.delete(p),e=>{
+    pending.delete(p)
+    if(e.safe)failed=e
+    if(state.pages.get(base)===p)state.pages.delete(base)
+   })
+  }
+  if(state.pages.size>=12)state.pages.delete(state.pages.keys().next().value)
+  state.pages.set(base,p)
+  return p
+ }
  const server=http.createServer(async(req,res)=>{
   if(req.method!=='GET'||req.url!==path||++count>18||failed){res.writeHead(403);res.end();return}
   const ctrl=new AbortController()
   requests.add(ctrl);res.once('close',()=>ctrl.abort())
   try{
-   const range=req.headers.range||'bytes=0-'
-   requireOK(/^bytes=\d{1,15}-\d{0,15}$/.test(range))
-   const r=await fetch(t.url,{headers:{range,referer:home,origin:new URL(home).origin,accept:'*/*','accept-encoding':'identity','user-agent':userAgent},redirect:'manual',signal:AbortSignal.any([ctrl.signal,AbortSignal.timeout(45000)])})
-   await checkStatus(r,'video')
-   const h={'content-type':'video/mp4','accept-ranges':'bytes'}
-   for(const key of ['content-length','content-range'])if(r.headers.has(key))h[key]=r.headers.get(key)
-   res.writeHead(r.status,h)
-   await pipeline(Readable.fromWeb(r.body),res)
+   const m=/^bytes=(\d{1,15})-(\d{0,15})$/.exec(req.headers.range||'bytes=0-')
+   requireOK(m)
+   const start=+m[1],base=start-start%pageSize
+   const head=await page(base)
+   if(ctrl.signal.aborted)return
+   const end=m[2]?Math.min(+m[2],state.total-1):state.total-1
+   if(start>end){res.writeHead(416,{'content-range':'bytes */'+state.total});res.end();return}
+   res.writeHead(206,{'content-type':'video/mp4','accept-ranges':'bytes','content-length':end-start+1,'content-range':'bytes '+start+'-'+end+'/'+state.total})
+   async function* content(){
+    for(let i=base;i<=end&&!ctrl.signal.aborted&&!failed;i+=pageSize){
+     const buf=i===base?head:await page(i)
+     if(ctrl.signal.aborted)return
+     yield buf.subarray(Math.max(start-i,0),Math.min(end-i+1,buf.length))
+    }
+   }
+   await pipeline(Readable.from(content(),{objectMode:false}),res)
   }catch(e){
    if(e.safe)failed=e
    if(!res.headersSent)res.writeHead(502)
@@ -149,7 +227,13 @@ async function serveTrack(t,run){
   if(failed)throw failed
   return out
  }catch(e){throw failed||e}
- finally{for(const c of requests)c.abort();server.closeAllConnections();server.close()}
+ finally{
+  stop.abort()
+  for(const c of requests)c.abort()
+  server.closeAllConnections()
+  server.close()
+  await Promise.allSettled(pending)
+ }
 }
 export async function decode(t,a){
  const start=a.start??0,grid=a.op==='watch',count=a.count??6,offset=a.offset??0,width=a.width??1920
@@ -205,7 +289,10 @@ async function processRequest(a){
  if(op==='info'||op==='resolve'){const {url,expire,...result}=t;return result}
  try{return await decode(t,a)}
  catch(e){
-  if(/^upstream_/.test(e.message))cache.delete(rev+':'+a.bvid+':'+a.page)
+  if(/^upstream|^invalid_range/.test(e.message)){
+   cache.delete(rev+':'+a.bvid+':'+a.page)
+   if(recent?.t===t){clearTimeout(recent.timer);recent=null}
+  }
   throw e
  }
 }
@@ -239,7 +326,7 @@ export function createService(){
    busy=true
    try{reply(200,await processRequest(a))}finally{busy=false}
   }catch(e){
-   if(e.safe&&['pts','decode','track_unavailable','jpeg','size'].includes(e.message))console.warn('media_check',e.message)
+   if(e.safe&&['pts','decode','track_unavailable','jpeg','size','invalid_range'].includes(e.message))console.warn('media_check',e.message)
    if(e.safe&&e.retry&&/^(?:upstream_|verify)/.test(e.message))block={until:Date.now()+e.retry*1000,stage:e.stage,reason:e.message}
    if(!res.headersSent)reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable',stage:e.safe?e.stage:undefined,reason:e.safe&&e.message==='cooldown'&&block?.until>Date.now()?block.reason:undefined},e.safe?e.retry:0)
   }
