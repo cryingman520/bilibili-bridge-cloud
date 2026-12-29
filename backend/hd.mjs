@@ -281,7 +281,7 @@ export async function decode(t,a){
 async function processRequest(a){
  const {actor,op}=a
  requireOK(typeof actor==='string'&&actor.length>=32&&actor.length<=96)
- if(op==='probe')return {ready:true,version}
+ if(op==='probe')return {ready:true,version,searchPermits:true}
  if(['start','poll'].includes(op))return account(a)
  requireOK(['info','frames','watch','resolve'].includes(op)&&/^BV[a-zA-Z0-9]{10}$/.test(a.bvid)&&finiteInt(a.page,1,10000))
  const {session,rev}=open(actor,'video',a.ticket)
@@ -296,54 +296,82 @@ async function processRequest(a){
   throw e
  }
 }
-// Public video search. One ordinary guest session, assigned by the site. No
-// account ticket, personal cookie, arbitrary URL, redirects, or request logs.
-// The query formatter is shared with the existing BiliLens web client.
+// Signed video search. Public searches receive no personal session.
+// The private operation also requires a separate, purpose-bound permit.
+// Both modes share one site-assigned device and one rate-limit window.
 const TABLE=[46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
 function wbiParams(params,img,sub,time=Math.floor(Date.now()/1000)) {
   const full=img+sub,key=TABLE.map(n=>full[n]).join('').slice(0,32),p={...params,wts:time};
   const query=Object.keys(p).sort().map(k=>encodeURIComponent(k)+'='+encodeURIComponent(String(p[k]).replace(/[!'()*]/g,''))).join('&');
   p.w_rid=createHash('md5').update(query+key).digest('hex');return p;
 }
-function publicSearch(){
+function searchSession(a){
+ requireOK(typeof a.actor==='string'&&a.actor.length>=32&&a.actor.length<=96&&typeof a.ticket==='string')
+ const v=open(a.actor,'video',a.ticket)
+ requireOK(v?.rev&&typeof v.session==='string'&&/^[\x21-\x7e]{1,1500}$/.test(v.session)&&!v.session.includes(';'),'expired',401)
+ return v
+}
+function issuePermit(a){
+ requireOK(Object.keys(a).every(k=>['op','actor','ticket','scope','expires'].includes(k))&&a.scope==='video_search_readonly'&&finiteInt(a.expires,Date.now()+1,Date.now()+maxSession+30000))
+ const {rev}=searchSession(a)
+ return {permit:seal(a.actor,'search-only',{rev},a.expires)}
+}
+function videoSearch(){
  const referer='https://search.bilibili.com/'
  let guest,material,blocked,active=false
- async function read(stage,path,params={}){
+ async function read(stage,path,params={},session=''){
   const url=new URL(api+path)
   for(const [k,v] of Object.entries(params))url.searchParams.set(k,String(v))
   const headers={accept:'application/json',referer,origin:new URL(referer).origin,'user-agent':userAgent}
   if(guest)headers.cookie='buvid3='+guest
+  if(session){
+   requireOK(guest&&url.origin===api&&['/x/web-interface/nav','/x/web-interface/wbi/search/type'].includes(url.pathname))
+   headers.cookie+='; SESSDATA='+session
+  }
   const r=await fetch(url,{headers,redirect:'manual',signal:AbortSignal.timeout(12500)})
   await checkStatus(r,stage)
   const j=await r.json(),d=j.data
-  if(stage==='search_nav'&&j.code===-101&&d?.wbi_img)return d
+  if(!session&&stage==='search_nav'&&j.code===-101&&d?.wbi_img&&!d?.v_voucher&&!d?.gaia_voucher&&!j.v_voucher)return d
   if(j.code!==0||d?.v_voucher||d?.gaia_voucher||j.v_voucher){
    console.warn('search_result',stage,Number.isSafeInteger(j.code)?j.code:'invalid')
-   if(j.code===-101)bad('search_login',401,0,stage)
    if([-352,-412,-509,-799,-401,-403,-1200].includes(j.code)||d?.v_voucher||d?.gaia_voucher||j.v_voucher)bad('verify',429,120,stage)
+   if(j.code===-101)bad('search_login',401,0,stage)
    bad('upstream',502,0,stage)
   }
+  if(session&&stage==='search_nav'&&d?.isLogin!==true)bad('search_login',401,0,stage)
   if(!d)bad('upstream',502,0,stage)
   return d
  }
  async function search(a){
-  requireOK(Object.keys(a).every(k=>['op','query','order','page'].includes(k))&&
+  const restricted=a.op==='accountSearch'
+  const keys=['op','query','order','page']
+  if(restricted)keys.push('actor','ticket','permit')
+  requireOK(Object.keys(a).every(k=>keys.includes(k))&&
    typeof a.query==='string'&&a.query.trim()&&a.query.length<=72&&!/[\p{Cc}]/u.test(a.query)&&
    ['totalrank','click','pubdate'].includes(a.order)&&finiteInt(a.page,1,100))
+  let session=''
+  if(restricted){
+   requireOK(typeof a.permit==='string','search_consent',403)
+   const v=searchSession(a)
+   requireOK(open(a.actor,'search-only',a.permit)?.rev===v.rev,'search_consent',403)
+   session=v.session
+  }
   if(!guest){
    const d=await read('search_guest','/x/frontend/finger/spi')
    if(!/^[a-zA-Z0-9_-]{12,100}$/.test(d.b_3||''))bad('upstream',502,0,'search_guest')
    guest=d.b_3
   }
-  if(!material||material.until<=Date.now()){
-   const {wbi_img:w}=await read('search_nav','/x/web-interface/nav')
+  let params=material
+  if(restricted||!params||params.until<=Date.now()){
+   const {wbi_img:w}=await read('search_nav','/x/web-interface/nav',{},session)
    const part=u=>String(u||'').split('/').pop().split('.')[0]
    const i=part(w?.img_url),j=part(w?.sub_url)
    if(!i||!j)bad('upstream',502,0,'search_nav')
-   material={i,j,until:Date.now()+1800000}
+   params={i,j,until:Date.now()+1800000}
+   if(!restricted)material=params
   }
   const p={search_type:'video',keyword:a.query.trim(),page:a.page,order:a.order,page_size:20,platform:'pc',web_location:1430654}
-  const d=await read('search_results','/x/web-interface/wbi/search/type',wbiParams(p,material.i,material.j))
+  const d=await read('search_results','/x/web-interface/wbi/search/type',wbiParams(p,params.i,params.j),session)
   if(!Array.isArray(d.result)&&Number(d.numResults)!==0)bad('incomplete',502,0,'search_results')
   const arr=Array.isArray(d.result)?d.result:[]
   const result=[]
@@ -358,7 +386,7 @@ function publicSearch(){
    result.push(item)
   }
   if(!result.length&&Number(d.numResults)>0&&a.page===1)bad('incomplete',502,0,'search_results')
-  return {result,page:a.page,order:a.order,numResults:Number(d.numResults)||0,numPages:Number(d.numPages)||0}
+  return {result,accountSearch:restricted,page:a.page,order:a.order,numResults:Number(d.numResults)||0,numPages:Number(d.numPages)||0}
  }
  return async(a,reply)=>{
   if(blocked?.until>Date.now())return reply(429,{error:'cooldown',stage:blocked.stage,reason:blocked.code},Math.ceil((blocked.until-Date.now())/1000))
@@ -410,7 +438,7 @@ function publicDetails(){
 
 export function createService(){
  const handleDetails=publicDetails()
- const handleSearch=publicSearch()
+ const handleSearch=videoSearch()
  requireOK(typeof token==='string'&&token.length>=43)
  let ok=false,probeAfter=0
  function available(){
@@ -439,7 +467,8 @@ export function createService(){
    seen.set(id,Date.now()+180000)
    const a=JSON.parse(body)
    if(a.op==='details')return await handleDetails(a,reply)
-   if(a.op==='search')return await handleSearch(a,reply)
+   if(a.op==='searchPermit')return reply(200,issuePermit(a))
+   if(a.op==='search'||a.op==='accountSearch')return await handleSearch(a,reply)
    if(['watch','frames','probe'].includes(a.op)&&!available())bad('offline',503,Math.max(1,Math.ceil((probeAfter-Date.now())/1000)))
    if(block?.until>Date.now())bad('cooldown',429,Math.ceil((block.until-Date.now())/1000),block.stage)
    if(busy)bad('busy',503,5)
