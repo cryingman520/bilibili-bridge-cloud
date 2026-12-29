@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {createService as createVideoService} from './hd.mjs';
 import {Readable} from 'node:stream';
 import {pathToFileURL} from 'node:url';
 import {allowTarget,forwardHeaders,boundedBytes,verifyEnvelope,decodeJson,encodeResponseHeaders,MAX_BODY,MAX_RESPONSE,CLOCK_WINDOW} from '../src/transport.js';
@@ -11,6 +12,9 @@ import {cropFrame} from './frame.mjs';
 // in the existing private Sites service and are never written to the host disk.
 export function createBackend({key=process.env.BILI_BACKEND_KEY,fetchImpl=fetch,clock=Date.now,logger=value=>console.log(JSON.stringify(value)),searchOptions={}}={}){
   if(typeof key!=='string'||key.length<40)throw new Error('Set BILI_BACKEND_KEY to at least 32 random bytes encoded as base64url.');
+  // Optional read-only decoder has its own key and encrypted tickets. No shared request cache.
+  const media = process.env.LENS_HD_AUTH?.length >= 43 ? createVideoService() : null;
+  if (media) console.info('BiliLens authenticated media route enabled');
   const nonces=new Map(),waiters=[],searchPolicy=createSearchPolicy({clock,...searchOptions});let active=0,incoming=0;
   const acquire=()=>{
     if(active<4){active++;return Promise.resolve();}
@@ -19,6 +23,7 @@ export function createBackend({key=process.env.BILI_BACKEND_KEY,fetchImpl=fetch,
   };
   const release=()=>{const next=waiters.shift();if(next){clearTimeout(next.timer);next.resolve();}else active--;};
   return http.createServer({maxHeaderSize:32768,requestTimeout:95000,headersTimeout:15000},async(req,res)=>{
+    if (media && req.url === '/v1/hd' && req.method === 'POST') return media.emit('request',req,res);
     const send=(status,value)=>{res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});res.end(JSON.stringify(value));};
     if(req.method==='GET'&&req.url==='/health')return send(200,{ok:true,service:'bilibili-backend',version:VERSION,stateless:true});
     if(req.method!=='POST'||req.url!=='/v1/bilibili')return send(404,{error:'NOT_FOUND'});
