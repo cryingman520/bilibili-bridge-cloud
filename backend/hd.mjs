@@ -296,7 +296,84 @@ async function processRequest(a){
   throw e
  }
 }
+// Public video search. One ordinary guest session, assigned by the site. No
+// account ticket, personal cookie, arbitrary URL, redirects, or request logs.
+// The query formatter is shared with the existing BiliLens web client.
+const TABLE=[46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
+function wbiParams(params,img,sub,time=Math.floor(Date.now()/1000)) {
+  const full=img+sub,key=TABLE.map(n=>full[n]).join('').slice(0,32),p={...params,wts:time};
+  const query=Object.keys(p).sort().map(k=>encodeURIComponent(k)+'='+encodeURIComponent(String(p[k]).replace(/[!'()*]/g,''))).join('&');
+  p.w_rid=createHash('md5').update(query+key).digest('hex');return p;
+}
+function publicSearch(){
+ const referer='https://search.bilibili.com/'
+ let guest,material,blocked,active=false
+ async function read(stage,path,params={}){
+  const url=new URL(api+path)
+  for(const [k,v] of Object.entries(params))url.searchParams.set(k,String(v))
+  const headers={accept:'application/json',referer,origin:new URL(referer).origin,'user-agent':userAgent}
+  if(guest)headers.cookie='buvid3='+guest
+  const r=await fetch(url,{headers,redirect:'manual',signal:AbortSignal.timeout(12500)})
+  await checkStatus(r,stage)
+  const j=await r.json(),d=j.data
+  if(stage==='search_nav'&&j.code===-101&&d?.wbi_img)return d
+  if(j.code!==0||d?.v_voucher||d?.gaia_voucher||j.v_voucher){
+   console.warn('search_result',stage,Number.isSafeInteger(j.code)?j.code:'invalid')
+   if(j.code===-101)bad('search_login',401,0,stage)
+   if([-352,-412,-509,-799,-401,-403,-1200].includes(j.code)||d?.v_voucher||d?.gaia_voucher||j.v_voucher)bad('verify',429,120,stage)
+   bad('upstream',502,0,stage)
+  }
+  if(!d)bad('upstream',502,0,stage)
+  return d
+ }
+ async function search(a){
+  requireOK(Object.keys(a).every(k=>['op','query','order','page'].includes(k))&&
+   typeof a.query==='string'&&a.query.trim()&&a.query.length<=72&&!/[\p{Cc}]/u.test(a.query)&&
+   ['totalrank','click','pubdate'].includes(a.order)&&finiteInt(a.page,1,100))
+  if(!guest){
+   const d=await read('search_guest','/x/frontend/finger/spi')
+   if(!/^[a-zA-Z0-9_-]{12,100}$/.test(d.b_3||''))bad('upstream',502,0,'search_guest')
+   guest=d.b_3
+  }
+  if(!material||material.until<=Date.now()){
+   const {wbi_img:w}=await read('search_nav','/x/web-interface/nav')
+   const part=u=>String(u||'').split('/').pop().split('.')[0]
+   const i=part(w?.img_url),j=part(w?.sub_url)
+   if(!i||!j)bad('upstream',502,0,'search_nav')
+   material={i,j,until:Date.now()+1800000}
+  }
+  const p={search_type:'video',keyword:a.query.trim(),page:a.page,order:a.order,page_size:20,platform:'pc',web_location:1430654}
+  const d=await read('search_results','/x/web-interface/wbi/search/type',wbiParams(p,material.i,material.j))
+  if(!Array.isArray(d.result)&&Number(d.numResults)!==0)bad('incomplete',502,0,'search_results')
+  const arr=Array.isArray(d.result)?d.result:[]
+  const result=[]
+  for(const x of arr.slice(0,60)){
+   if(!x||x.is_ad||x.ad_info||!/^BV[a-zA-Z0-9]{10}$/.test(x.bvid)||!x.title)continue
+   const item={}
+   for(const k of ['bvid','title','author','cid','pic','play','pubdate','duration','typename']){
+    const value=x[k]
+    if(typeof value==='string')item[k]=value.slice(0,512)
+    else if(Number.isFinite(value))item[k]=value
+   }
+   result.push(item)
+  }
+  if(!result.length&&Number(d.numResults)>0&&a.page===1)bad('incomplete',502,0,'search_results')
+  return {result,page:a.page,order:a.order,numResults:Number(d.numResults)||0,numPages:Number(d.numPages)||0}
+ }
+ return async(a,reply)=>{
+  if(blocked?.until>Date.now())return reply(429,{error:'cooldown',stage:blocked.stage,reason:blocked.code},Math.ceil((blocked.until-Date.now())/1000))
+  if(active)return reply(503,{error:'busy'},3)
+  active=true
+  try{reply(200,await search(a))}
+  catch(e){
+   if(e.safe&&e.retry&&/^(?:upstream_|verify)/.test(e.message))blocked={until:Date.now()+e.retry*1000,code:e.message,stage:e.stage}
+   reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable',stage:e.safe?e.stage:'search_results'},e.safe?e.retry:0)
+  }finally{active=false}
+ }
+}
+
 export function createService(){
+ const handleSearch=publicSearch()
  requireOK(typeof token==='string'&&token.length>=43)
  const ok=spawnSync('ffmpeg',['-version'],{env,timeout:4500}).status===0
  let busy=false,block=null
@@ -314,9 +391,10 @@ export function createService(){
    for(const table of [seen,until])for(const [k,v] of table)if(v<Date.now())table.delete(k)
    requireOK(!seen.has(id),'replay',409)
    seen.set(id,Date.now()+180000)
+   const a=JSON.parse(body)
+   if(a.op==='search')return await handleSearch(a,reply)
    if(!ok)bad('offline',503)
    if(block?.until>Date.now())bad('cooldown',429,Math.ceil((block.until-Date.now())/1000),block.stage)
-   const a=JSON.parse(body)
    if(busy)bad('busy',503,5)
    if(a.op==='start'||a.op==='poll'){
     const key=a.op+':'+a.actor
