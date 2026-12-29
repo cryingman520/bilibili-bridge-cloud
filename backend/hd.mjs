@@ -16,7 +16,7 @@ const src='main-fe-header'
 const until=new Map(),seen=new Map()
 const maxSession=30*86400000
 const finiteInt=(x,min,max)=>Number.isSafeInteger(x)&&x>=min&&x<=max
-const bad=(code='unavailable',status=502,retry=0)=>{throw Object.assign(Error(code),{safe:true,status,retry})}
+const bad=(code='unavailable',status=502,retry=0,stage)=>{throw Object.assign(Error(code),{safe:true,status,retry,stage})}
 const requireOK=(v,code='input',status=400)=>{if(!v)bad(code,status)}
 const nonce=()=>randomBytes(16).toString('hex')
 function seal(actor,kind,value,expires){
@@ -35,27 +35,32 @@ function open(actor,kind,data){
  bad('expired',401)
 }
 const userAgent='BiliLens/2.6 (private video analysis)'
-async function checkStatus(r){
+async function checkStatus(r,stage){
  if(r.ok)return
  const h=r.headers.get('retry-after')||''
  const wait=Number(h)||Math.ceil((Date.parse(h)-Date.now())/1000)||0
  await r.body?.cancel().catch(()=>{})
- if([403,412,429].includes(r.status))bad('upstream_'+r.status,r.status,Math.max(wait,120))
- bad('upstream')
+ // Only constant stage names and numeric status codes, never URLs or responses.
+ console.warn('media_response',stage,r.status)
+ if([403,412,429].includes(r.status))bad('upstream_'+r.status,r.status,Math.max(wait,120),stage)
+ bad('upstream',502,0,stage)
 }
 async function getJSON(endpoint,params={},session=''){
  const url=new URL(endpoint)
  for(const [k,v] of Object.entries(params))url.searchParams.set(k,String(v))
+ const stage=url.origin!==api?'passport':url.pathname.endsWith('/view')?'part':url.pathname.endsWith('/playurl')?'manifest':'account'
  const headers={accept:'application/json',referer:home,'user-agent':userAgent}
+ if(stage==='manifest'||stage==='part')headers.origin=new URL(home).origin
  if(session){
   requireOK(url.origin===api&&/^[\x21-\x7e]{1,1500}$/.test(session)&&!session.includes(';'))
   headers.cookie='SESSDATA='+session
  }
  const r=await fetch(url,{headers,redirect:'manual',signal:AbortSignal.timeout(14000)})
- await checkStatus(r)
+ await checkStatus(r,stage)
  const j=await r.json()
+ if(j.code!==0)console.warn('media_result',stage,Number.isSafeInteger(j.code)?j.code:'invalid')
  if(j.code===-101)bad('expired',401)
- if([-352,-412,-509,-799,-401,-403,-1200].includes(j.code)||j.data?.v_voucher||j.data?.gaia_voucher||j.v_voucher)bad('verify',429,120)
+ if([-352,-412,-509,-799,-401,-403,-1200].includes(j.code)||j.data?.v_voucher||j.data?.gaia_voucher||j.v_voucher)bad('verify',429,120,stage)
  requireOK(j.code===0&&j.data,'upstream',502)
  return [j.data,r]
 }
@@ -126,8 +131,8 @@ async function serveTrack(t,run){
   try{
    const range=req.headers.range||'bytes=0-'
    requireOK(/^bytes=\d{1,15}-\d{0,15}$/.test(range))
-   const r=await fetch(t.url,{headers:{range,referer:home+'video/'+t.bvid+'/','user-agent':userAgent},redirect:'manual',signal:AbortSignal.any([ctrl.signal,AbortSignal.timeout(45000)])})
-   await checkStatus(r)
+   const r=await fetch(t.url,{headers:{range,referer:home,origin:new URL(home).origin,accept:'*/*','accept-encoding':'identity','user-agent':userAgent},redirect:'manual',signal:AbortSignal.any([ctrl.signal,AbortSignal.timeout(45000)])})
+   await checkStatus(r,'video')
    const h={'content-type':'video/mp4','accept-ranges':'bytes'}
    for(const key of ['content-length','content-range'])if(r.headers.has(key))h[key]=r.headers.get(key)
    res.writeHead(r.status,h)
@@ -198,12 +203,16 @@ async function processRequest(a){
  const {session,rev}=open(actor,'video',a.ticket)
  const t=await track(a,session,rev)
  if(op==='info'||op==='resolve'){const {url,expire,...result}=t;return result}
- return decode(t,a)
+ try{return await decode(t,a)}
+ catch(e){
+  if(/^upstream_/.test(e.message))cache.delete(rev+':'+a.bvid+':'+a.page)
+  throw e
+ }
 }
 export function createService(){
  requireOK(typeof token==='string'&&token.length>=43)
  const ok=spawnSync('ffmpeg',['-version'],{env,timeout:4500}).status===0
- let busy=false,block=0
+ let busy=false,block=null
  return http.createServer({maxHeaderSize:4096,requestTimeout:15000},async(req,res)=>{
   const reply=(code,value,retry=0)=>{res.writeHead(code,{'content-type':'application/json','cache-control':'private, no-store','x-content-type-options':'nosniff',...(retry?{'retry-after':String(retry)}:{})});res.end(JSON.stringify(value))}
   if(req.method==='GET'&&req.url==='/health')return reply(ok?200:503,{ok,version})
@@ -219,7 +228,7 @@ export function createService(){
    requireOK(!seen.has(id),'replay',409)
    seen.set(id,Date.now()+180000)
    if(!ok)bad('offline',503)
-   if(block>Date.now())bad('cooldown',429,Math.ceil((block-Date.now())/1000))
+   if(block?.until>Date.now())bad('cooldown',429,Math.ceil((block.until-Date.now())/1000),block.stage)
    const a=JSON.parse(body)
    if(busy)bad('busy',503,5)
    if(a.op==='start'||a.op==='poll'){
@@ -230,8 +239,9 @@ export function createService(){
    busy=true
    try{reply(200,await processRequest(a))}finally{busy=false}
   }catch(e){
-   if(e.safe&&e.retry&&/^(?:upstream_|verify)/.test(e.message))block=Date.now()+e.retry*1000
-   if(!res.headersSent)reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable'},e.safe?e.retry:0)
+   if(e.safe&&['pts','decode','track_unavailable','jpeg','size'].includes(e.message))console.warn('media_check',e.message)
+   if(e.safe&&e.retry&&/^(?:upstream_|verify)/.test(e.message))block={until:Date.now()+e.retry*1000,stage:e.stage,reason:e.message}
+   if(!res.headersSent)reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable',stage:e.safe?e.stage:undefined,reason:e.safe&&e.message==='cooldown'&&block?.until>Date.now()?block.reason:undefined},e.safe?e.retry:0)
   }
  })
 }
