@@ -372,7 +372,44 @@ function publicSearch(){
  }
 }
 
+// Resolve only a bounded list of public videos. No search, account, media URL,
+// or client-supplied endpoint participates in this lookup.
+function publicDetails(){
+ let busy=false,until=0
+ async function one(bvid){
+  const u=new URL(api+'/x/web-interface/view')
+  u.searchParams.set('bvid',bvid)
+  const r=await fetch(u,{redirect:'manual',headers:{accept:'application/json',referer:home,'user-agent':userAgent},signal:AbortSignal.timeout(10000)})
+  await checkStatus(r,'details')
+  const {data:d,code,v_voucher}=await r.json()
+  if(v_voucher||d?.v_voucher||d?.gaia_voucher||[-352,-412,-509,-799,-401,-403,-1200].includes(code))bad('verify',429,120,'details')
+  if([-404,62002,62004,62012].includes(code))return null
+  if(code!==0||d?.bvid!==bvid||!d.title)bad('upstream',502,0,'details')
+  const str=v=>typeof v==='string'?v.slice(0,360):''
+  const num=v=>Number.isSafeInteger(v)&&v>=0?v:undefined
+  return {bvid,cid:num(d.pages?.[0]?.cid),title:str(d.title),author:str(d.owner?.name),pic:str(d.pic),typename:str(d.tname),play:num(d.stat?.view),pubdate:num(d.pubdate),duration:num(d.duration),copyright:num(d.copyright)}
+ }
+ return async(a,reply)=>{
+  if(until>Date.now())return reply(429,{error:'cooldown'},Math.ceil((until-Date.now())/1000))
+  if(busy)return reply(503,{error:'busy'},4)
+  busy=true
+  try{
+   requireOK(Object.keys(a).length===2&&Array.isArray(a.ids)&&a.ids.length>=1&&a.ids.length<=4&&a.ids.every(s=>typeof s==='string'&&/^BV[a-zA-Z0-9]{10}$/.test(s)))
+   const result=[]
+   for(const id of new Set(a.ids)){
+    const item=await one(id)
+    if(item)result.push(item)
+   }
+   reply(200,{result})
+  }catch(e){
+   if(e.safe&&e.retry)until=Date.now()+e.retry*1000
+   reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable'},e.safe?e.retry:0)
+  }finally{busy=false}
+ }
+}
+
 export function createService(){
+ const handleDetails=publicDetails()
  const handleSearch=publicSearch()
  requireOK(typeof token==='string'&&token.length>=43)
  const ok=spawnSync('ffmpeg',['-version'],{env,timeout:4500}).status===0
@@ -392,6 +429,7 @@ export function createService(){
    requireOK(!seen.has(id),'replay',409)
    seen.set(id,Date.now()+180000)
    const a=JSON.parse(body)
+   if(a.op==='details')return await handleDetails(a,reply)
    if(a.op==='search')return await handleSearch(a,reply)
    if(!ok)bad('offline',503)
    if(block?.until>Date.now())bad('cooldown',429,Math.ceil((block.until-Date.now())/1000),block.stage)
