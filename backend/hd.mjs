@@ -412,11 +412,20 @@ export function createService(){
  const handleDetails=publicDetails()
  const handleSearch=publicSearch()
  requireOK(typeof token==='string'&&token.length>=43)
- const ok=spawnSync('ffmpeg',['-version'],{env,timeout:4500}).status===0
+ let ok=false,probeAfter=0
+ function available(){
+  if(!ok&&Date.now()>=probeAfter){
+   const {status,error}=spawnSync('ffmpeg',['-version'],{env,timeout:12000,stdio:'ignore'})
+   ok=status===0
+   probeAfter=Date.now()+15000
+   if(!ok)console.warn('media_check','offline',error?.code||status||'timeout')
+  }
+  return ok
+ }
  let busy=false,block=null
  return http.createServer({maxHeaderSize:4096,requestTimeout:15000},async(req,res)=>{
   const reply=(code,value,retry=0)=>{res.writeHead(code,{'content-type':'application/json','cache-control':'private, no-store','x-content-type-options':'nosniff',...(retry?{'retry-after':String(retry)}:{})});res.end(JSON.stringify(value))}
-  if(req.method==='GET'&&req.url==='/health')return reply(ok?200:503,{ok,version})
+  if(req.method==='GET'&&req.url==='/health')return reply(available()?200:503,{ok,version})
   if(req.method!=='POST'||req.url!=='/v1/hd')return reply(404,{error:'path'})
   try{
    const time=req.headers['x-hd-time'],id=req.headers['x-hd-id'],mac=req.headers['x-hd-signature']
@@ -431,7 +440,7 @@ export function createService(){
    const a=JSON.parse(body)
    if(a.op==='details')return await handleDetails(a,reply)
    if(a.op==='search')return await handleSearch(a,reply)
-   if(!ok)bad('offline',503)
+   if(['watch','frames','probe'].includes(a.op)&&!available())bad('offline',503,Math.max(1,Math.ceil((probeAfter-Date.now())/1000)))
    if(block?.until>Date.now())bad('cooldown',429,Math.ceil((block.until-Date.now())/1000),block.stage)
    if(busy)bad('busy',503,5)
    if(a.op==='start'||a.op==='poll'){
@@ -442,6 +451,7 @@ export function createService(){
    busy=true
    try{reply(200,await processRequest(a))}finally{busy=false}
   }catch(e){
+   if(e.message==='ffmpeg'){ok=false;probeAfter=0}
    if(e.safe&&['pts','decode','track_unavailable','jpeg','size','invalid_range'].includes(e.message))console.warn('media_check',e.message)
    if(e.safe&&e.retry&&/^(?:upstream_|verify)/.test(e.message))block={until:Date.now()+e.retry*1000,stage:e.stage,reason:e.message}
    if(!res.headersSent)reply(e.safe?e.status:502,{error:e.safe?e.message:'unavailable',stage:e.safe?e.stage:undefined,reason:e.safe&&e.message==='cooldown'&&block?.until>Date.now()?block.reason:undefined},e.safe?e.retry:0)
